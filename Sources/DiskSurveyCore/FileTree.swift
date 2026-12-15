@@ -8,7 +8,7 @@ public typealias KindID = UInt16
 
 /// Version of the Disk Survey engine, shared by the app and the CLI.
 public enum DiskSurveyVersion {
-    public static let string = "1.0.0"
+    public static let string = "1.1.0"
 }
 
 /// Per-node attribute bits.
