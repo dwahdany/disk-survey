@@ -95,7 +95,8 @@ final class AppModel {
         guard let model = activeWindow, model.phase != .start else { return CommandState() }
         return CommandState(
             hasScan: true, loaded: model.phase == .loaded, scanning: model.phase == .scanning, canAct: model.canActOnFiles,
-            canTrash: model.canTrash, canUndoTrash: model.canUndoTrash, canGoBack: model.canGoBack,
+            canTrash: model.canTrash, canUndoTrash: model.canUndoTrash, canExclude: model.canExclude,
+            hasExclusions: !model.hiddenPaths.isEmpty, canGoBack: model.canGoBack,
             canGoForward: model.canGoForward, canZoomOut: model.canZoomOut, canZoomIn: model.canActOnFiles,
             locationMissing: model.locationMissing, textEditing: textEditing)
     }

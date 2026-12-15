@@ -330,6 +330,9 @@ struct FileRowList: View {
             Button("Quick Look") { model.act(on: row) { $0.toggleQuickLook() } }
             Button("Copy Path") { model.act(on: row) { $0.copyPaths() } }
             Divider()
+            Button("Exclude from This Scan") { model.act(on: row) { $0.excludeSelection(permanently: false) } }
+            Button("Exclude from All Scans") { model.act(on: row) { $0.excludeSelection(permanently: true) } }
+            Divider()
             Button("Move to Trash…") { model.act(on: row) { $0.requestTrash() } }
         }
         .help("\(row.location)/\(row.name)")
@@ -607,6 +610,12 @@ struct InfoTab: View {
                     fact("Unreadable", Format.counted(summary.totalIssueCount, singular: "folder", plural: "folders"))
                 }
             }
+            if !model.hiddenItems.isEmpty {
+                let totals = model.hiddenTotals
+                fact(
+                    "Hidden", "\(Format.bytes(model.sizeMode == .allocated ? totals.allocated : totals.logical)) in \(Format.items(model.hiddenItems.count))",
+                    detail: model.hiddenItems.map(\.path).joined(separator: "\n"))
+            }
         }
         if let volume = model.rootVolume, model.phase == .loaded, model.preferences.showHiddenSpace {
             Divider()
@@ -617,6 +626,7 @@ struct InfoTab: View {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
                     fact("Total", Format.bytes(volume.totalCapacity))
                     fact("In the map", Format.bytes(breakdown.scanned))
+                    if breakdown.leftOut > 0 { fact("Hidden", Format.bytes(breakdown.leftOut)) }
                     fact("Not visible", Format.bytes(breakdown.hidden))
                     fact("Purgeable", Format.bytes(breakdown.purgeable))
                     fact("Free", Format.bytes(breakdown.free))

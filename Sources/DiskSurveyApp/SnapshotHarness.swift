@@ -133,6 +133,7 @@ final class SnapshotHarness {
         }
         if let show = options.showOutline { preferences.showsOutline = show }
         if options.inspector == "off" { preferences.showsInspector = false }
+        if let hide = options.hideSystem { preferences.hidesSystemFolders = hide }
 
         if options.forgetGrants {
             model.app.access.forgetAll()
@@ -174,6 +175,16 @@ final class SnapshotHarness {
         }
         if let style = options.style.flatMap(MapStyleSetting.init) { preferences.mapStyle = style }
         if let depth = options.depth { preferences.mapDepth = depth }
+        if !options.hidePaths.isEmpty, let tree = model.tree {
+            let nodes = options.hidePaths.compactMap { tree.node(atPath: $0) }
+            model.select(Set(nodes), primary: nodes.first)
+            model.excludeSelection(permanently: false)
+            while model.tree.map({ tree in nodes.contains { !tree.isRemoved($0) } }) == true { await pause(0.05) }
+            if let hidden = model.hiddenItems.first { print("hidden: \(model.hiddenItems.count) items, first \(hidden.path)") }
+        }
+        if model.preferences.hidesSystemFolders {
+            print("hidden: \(model.hiddenItems.map(\.name).joined(separator: " ")) — \(Format.bytes(model.hiddenTotals.allocated))")
+        }
         if let tree = model.tree {
             if let path = options.zoomPath, let node = tree.node(atPath: path) { model.zoom(to: node) }
             if let path = options.selectPath, let node = tree.node(atPath: path) { model.reveal(node) }

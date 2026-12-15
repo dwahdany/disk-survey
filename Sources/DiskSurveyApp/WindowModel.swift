@@ -76,7 +76,7 @@ struct SearchToken: Identifiable, Hashable, Sendable {
 }
 
 struct ToastMessage: Identifiable, Equatable {
-    enum Action: Equatable { case undoTrash, showIssues, grantAccess }
+    enum Action: Equatable { case undoTrash, showIssues, grantAccess, undoExclusion }
     var id = UUID()
     var symbol: String
     var text: String
@@ -159,7 +159,21 @@ final class WindowModel: Identifiable {
 
     private(set) var phase = Phase.start
     private(set) var scanRoot: URL?
+    /// The tree on screen: the scanned tree without what the view hides (see `TreeViewFilter`).
+    /// Node ids are the same as in `fullTree`.
     private(set) var tree: FileTree?
+    /// The tree as scanned (and changed since by trashing and rescans). Every mutation starts
+    /// from this one; `tree` is derived from it.
+    @ObservationIgnored private(set) var fullTree: FileTree?
+    /// What is left out of `tree`, with sizes, for the status bar and its popover.
+    private(set) var hiddenItems: [HiddenItem] = []
+    /// Space the hidden items take (in the current size mode's sense, both kept).
+    private(set) var hiddenTotals = FileTree.Totals.zero
+    /// Items excluded from this scan in this window (paths as the tree spells them). Kept
+    /// across rescans of the same location, forgotten when the window scans something else.
+    private(set) var hiddenPaths: [String] = []
+    /// The filter `tree` was derived with.
+    @ObservationIgnored private var appliedFilter = TreeViewFilter.none
     /// Bumped whenever `tree` is assigned.
     private(set) var treeGeneration = 0
     /// Bumped whenever node ids of the previous tree stop being valid.
@@ -239,6 +253,9 @@ final class WindowModel: Identifiable {
     var showsIssues = false
     var showsVolumeInfo = false
     var isDropTargeted = false
+    var showsHiddenItems = false
+    /// What the last exclusion did, for its Undo.
+    @ObservationIgnored var lastExclusion: (paths: [String], permanently: Bool)?
     @ObservationIgnored var lastTrash: [TrashedItem] = [] { didSet { canUndoTrash = !lastTrash.isEmpty } }
     private(set) var canUndoTrash = false
 
@@ -361,7 +378,7 @@ final class WindowModel: Identifiable {
 
     /// Space the volume reports as used that the scan did not find.
     var hiddenSpace: UInt64? {
-        guard phase == .loaded, let rootVolume, let tree, summary?.wasCancelled != true else { return nil }
+        guard phase == .loaded, let rootVolume, let tree = fullTree, summary?.wasCancelled != true else { return nil }
         let scanned = tree.size(of: tree.root)
         return rootVolume.usedCapacity > scanned ? rootVolume.usedCapacity - scanned : 0
     }
@@ -376,6 +393,11 @@ final class WindowModel: Identifiable {
         let url = url.standardizedFileURL
         adoptAccess(lease, for: url)
         tearDown()
+        // Items excluded from this scan stay excluded when the same location is scanned again.
+        if url != scanRoot {
+            hiddenPaths = []
+            lastExclusion = nil
+        }
         scanToken += 1
         let token = scanToken
         IconCache.shared.invalidatePathIcons(under: url.path)
@@ -427,14 +449,18 @@ final class WindowModel: Identifiable {
                 }
                 let start = Date()
                 let snapshot = session.snapshot()
+                guard let filter = await self?.viewFilter else { break }
+                let shown = WindowModel.derive(snapshot, filter: filter)
                 let cost = Date().timeIntervalSince(start)
-                await self?.applySnapshot(snapshot, token: token)
+                await self?.applySnapshot(shown, token: token)
                 delay = ScanSession.snapshotDelay(entries: entries, lastCost: cost) ?? 1
             }
         }
         Task { [weak self] in
             let result = await session.result()
-            self?.finishScan(result, token: token)
+            guard let self, self.scanToken == token, let filter = Optional(self.viewFilter) else { return }
+            let shown = await Task.detached(priority: .userInitiated) { WindowModel.derive(result.tree, filter: filter) }.value
+            self.finishScan(result, shown: shown, token: token)
         }
     }
 
@@ -443,14 +469,14 @@ final class WindowModel: Identifiable {
         session?.cancel()
     }
 
-    private func applySnapshot(_ snapshot: FileTree, token: Int) {
+    private func applySnapshot(_ snapshot: ShownTree, token: Int) {
         guard token == scanToken, phase == .scanning else { return }
         replaceTreeCarryingStateByPath(snapshot)
     }
 
     /// Assigns a tree whose node ids are unrelated to the current one, carrying the zoom root
     /// and (a bounded part of) the selection across by path.
-    private func replaceTreeCarryingStateByPath(_ new: FileTree) {
+    private func replaceTreeCarryingStateByPath(_ shown: ShownTree) {
         var rootPath: String?
         var selectionPaths: [String] = []
         var primaryPath: String?
@@ -461,7 +487,8 @@ final class WindowModel: Identifiable {
             selectionPaths = selection.prefix(200).map { old.path(of: $0) }
             primaryPath = primarySelection.map { old.path(of: $0) }
         }
-        setTree(new, idsStable: false)
+        setTree(shown, idsStable: false)
+        guard let new = tree else { return }
         backStack = []
         forwardStack = []
         if let rootPath, let node = new.node(atPath: rootPath), new.isDirectory(node) { rootNode = node } else { rootNode = 0 }
@@ -478,7 +505,7 @@ final class WindowModel: Identifiable {
         }
     }
 
-    private func finishScan(_ result: ScanResult, token: Int) {
+    private func finishScan(_ result: ScanResult, shown: ShownTree, token: Int) {
         guard token == scanToken else { return }
         progressTask?.cancel()
         snapshotTask?.cancel()
@@ -517,8 +544,9 @@ final class WindowModel: Identifiable {
             return
         }
 
-        replaceTreeCarryingStateByPath(result.tree)
+        replaceTreeCarryingStateByPath(shown)
         phase = .loaded
+        // The scan's own figures (summary, recent scans) are those of everything it found.
         let tree = result.tree
         let files = tree.fileCount(of: tree.root)
         summary = ScanSummary(
@@ -588,7 +616,7 @@ final class WindowModel: Identifiable {
 
     private func finishSynthetic(_ tree: FileTree, duration: TimeInterval, token: Int) {
         guard token == scanToken else { return }
-        replaceTreeCarryingStateByPath(tree)
+        replaceTreeCarryingStateByPath(Self.derive(tree, filter: viewFilter))
         phase = .loaded
         summary = ScanSummary(
             duration: duration, files: tree.fileCount(of: 0), size: tree.size(of: 0), issues: [], totalIssueCount: 0,
@@ -608,8 +636,18 @@ final class WindowModel: Identifiable {
 
     // MARK: Tree assignment
 
-    private func setTree(_ new: FileTree?, idsStable: Bool) {
+    private func setTree(_ shown: ShownTree?, idsStable: Bool) {
+        // Derived with a filter that has changed since (a toggle while it was on its way): shown
+        // as it is for now; the change queued its own derivation (off the main thread), which
+        // replaces it. `appliedFilter` says which filter this tree was made with.
+        if let current = shown, current.filter != viewFilter { viewFilterChanged() }
+        let new = shown?.shown
+        fullTree = shown?.full
         tree = new
+        appliedFilter = shown?.filter ?? .none
+        if hiddenItems != shown?.hidden ?? [] { hiddenItems = shown?.hidden ?? [] }
+        if hiddenTotals != shown?.hiddenTotals ?? .zero { hiddenTotals = shown?.hiddenTotals ?? .zero }
+        if hiddenItems.isEmpty, showsHiddenItems { showsHiddenItems = false }
         treeGeneration += 1
         if !idsStable { idEpoch += 1 }
         if new == nil {
@@ -633,8 +671,9 @@ final class WindowModel: Identifiable {
 
     /// Replaces the tree after an in-place mutation (ids of surviving nodes unchanged) and
     /// drops references to nodes that no longer exist.
-    func adoptMutatedTree(_ new: FileTree) {
-        setTree(new, idsStable: true)
+    func adoptMutatedTree(_ shown: ShownTree) {
+        setTree(shown, idsStable: true)
+        guard let new = tree else { return }
         let alive: (NodeID) -> Bool = { Int($0) < new.count && !new.isRemoved($0) }
         if !alive(rootNode) || !new.isDirectory(rootNode) {
             rootNode = backStack.last(where: { alive($0) && new.isDirectory($0) }) ?? 0
@@ -649,6 +688,153 @@ final class WindowModel: Identifiable {
     }
 
     func setBusy(_ message: String?) { busyMessage = message }
+
+    // MARK: Hiding and excluding
+
+    /// What the view leaves out right now: the window's excluded items and, if the setting is
+    /// on, the system folders.
+    var viewFilter: TreeViewFilter {
+        TreeViewFilter(hidesSystemFolders: preferences.hidesSystemFolders, hiddenPaths: hiddenPaths)
+    }
+
+    /// `full` and what of it is shown under `filter`. Walks the hidden subtrees (over a million
+    /// nodes for the system folders of a startup disk), so callers run it off the main thread.
+    ///
+    /// `mirroring` is the tree that was shown under the same filter, with the mutation that made
+    /// `full` applied to it as well (same node ids): then only newly hidden items are removed,
+    /// instead of walking every hidden subtree again.
+    nonisolated static func derive(_ full: FileTree, filter: TreeViewFilter, mirroring previous: FileTree? = nil) -> ShownTree {
+        let nodes = filter.hiddenNodes(in: full)
+        guard !nodes.isEmpty else { return ShownTree(full: full, shown: full, filter: filter) }
+        var shown = previous ?? full
+        let pending = nodes.filter { !shown.isRemoved($0) }
+        if !pending.isEmpty { shown.remove(pending) }
+        let system = Set(filter.hidesSystemFolders ? SystemFolders.nodes(in: full) : [])
+        // An item inside another hidden item is not listed by itself (it comes back into effect
+        // if the outer one is shown again).
+        let outermost = nodes.filter { node in !nodes.contains { $0 != node && full.isAncestor($0, of: node) } }
+        let items = outermost.map { node in
+            HiddenItem(
+                path: full.path(of: node), name: full.name(of: node), isDirectory: full.isDirectory(node),
+                totals: full.totals(of: node), isSystem: system.contains(node))
+        }
+        let before = full.totals(of: full.root)
+        let after = shown.totals(of: shown.root)
+        let totals = FileTree.Totals(
+            allocated: before.allocated &- after.allocated, logical: before.logical &- after.logical,
+            fileCount: before.fileCount - after.fileCount)
+        return ShownTree(full: full, shown: shown, filter: filter, hidden: items, hiddenTotals: totals)
+    }
+
+    /// The tree shown, when it was made with the filter that is current: a mutation applied to
+    /// both trees then needs only the newly hidden items removed (see `derive`).
+    var mirrorForMutation: FileTree? {
+        guard let tree, let fullTree, appliedFilter == viewFilter, tree.count == fullTree.count else { return nil }
+        return tree
+    }
+
+    /// Shows the tree again under the current filter (after it changed). Queued like every
+    /// mutation, so it neither overtakes nor is overtaken by a trash or a rescan.
+    func viewFilterChanged() {
+        enqueueMutation { [weak self] in await self?.reapplyViewFilter() }
+    }
+
+    private func reapplyViewFilter() async {
+        guard let full = fullTree, appliedFilter != viewFilter else { return }
+        let filter = viewFilter
+        let generation = treeGeneration
+        let shown = await Task.detached(priority: .userInitiated) { WindowModel.derive(full, filter: filter) }.value
+        // A newer tree (a scan snapshot, a mutation) was derived with the filter as it is now,
+        // or the filter changed again and a newer derivation is queued.
+        guard generation == treeGeneration, filter == viewFilter else { return }
+        // Nothing was hidden and nothing is: the tree on screen stays, and so does its layout.
+        if shown.hidden.isEmpty, hiddenItems.isEmpty {
+            appliedFilter = filter
+            return
+        }
+        adoptMutatedTree(shown)
+    }
+
+    /// Items of the selection that can be excluded: not the scanned location itself, real
+    /// files, and with a name that can be written as a path.
+    func excludableSelection() -> [NodeID] {
+        guard let tree else { return [] }
+        return topLevelSelection().filter { node in
+            node != tree.root && !tree.flags(of: node).contains(.synthetic) && !tree.hasLossyPath(node)
+        }
+    }
+
+    /// For menus: reads only whether anything is selected, so it does not redraw them on every
+    /// click (`excludeSelection` says so when the selection cannot be excluded).
+    var canExclude: Bool { phase != .start && !selectionIsEmpty }
+
+    /// Leaves the selected items out of this window's map, at once and without scanning again.
+    /// `permanently` also adds them to Settings › Scanning › Excluded folders, so no later scan
+    /// reads them.
+    func excludeSelection(permanently: Bool) {
+        guard phase != .start, let tree else { return }
+        let nodes = excludableSelection()
+        guard !nodes.isEmpty else {
+            if !selectionIsEmpty {
+                show(ToastMessage(
+                    symbol: "exclamationmark.triangle", text: "This can’t be excluded",
+                    detail: "The scanned location itself, and items whose name is not valid text, stay in the map."), duration: 4)
+            }
+            return
+        }
+        // Items already on their way out (the map has not caught up yet) are not excluded twice:
+        // that would make Undo forget what the first exclusion did.
+        let fresh = nodes.filter { !hiddenPaths.contains(tree.path(of: $0)) }
+        guard !fresh.isEmpty else { return }
+        let paths = fresh.map { tree.path(of: $0) }
+        var size: UInt64 = 0
+        for node in fresh { size &+= self.size(of: node, in: tree) }
+        for path in paths where !hiddenPaths.contains(path) { hiddenPaths.append(path) }
+        var added: [String] = []
+        if permanently {
+            for path in paths where !preferences.excludedPaths.contains(path) {
+                preferences.excludedPaths.append(path)
+                added.append(path)
+            }
+        }
+        lastExclusion = (paths, permanently)
+        permanentlyAdded = added
+        viewFilterChanged()
+        let name = fresh.count == 1 ? "“\(tree.name(of: fresh[0]))”" : Format.items(fresh.count)
+        show(ToastMessage(
+            symbol: permanently ? "nosign" : "eye.slash",
+            text: permanently ? "Excluded \(name) from all scans" : "Excluded \(name) from this scan",
+            detail: permanently
+                ? "\(Format.bytes(size)) left out. Later scans skip it; Settings › Scanning lists it."
+                : "\(Format.bytes(size)) left out of the map. Show it again from the status bar.",
+            actionTitle: "Undo", action: .undoExclusion))
+    }
+
+    /// Settings entries made by the last permanent exclusion: Undo takes back exactly these,
+    /// not entries that were there before.
+    @ObservationIgnored private var permanentlyAdded: [String] = []
+
+    func undoExclusion() {
+        guard let last = lastExclusion else { return }
+        lastExclusion = nil
+        showAgain(last.paths, alsoInSettings: permanentlyAdded)
+        permanentlyAdded = []
+    }
+
+    /// Brings excluded items back into the map. Paths in `alsoInSettings` stop being excluded
+    /// from scans as well.
+    func showAgain(_ paths: [String], alsoInSettings: [String] = []) {
+        let before = hiddenPaths
+        hiddenPaths.removeAll { paths.contains($0) }
+        if !alsoInSettings.isEmpty { preferences.excludedPaths.removeAll { alsoInSettings.contains($0) } }
+        if hiddenPaths != before { viewFilterChanged() }
+    }
+
+    /// Shows everything the window hides, system folders included.
+    func showAllHidden() {
+        showAgain(hiddenPaths)
+        if preferences.hidesSystemFolders { preferences.hidesSystemFolders = false }
+    }
 
     // MARK: Rescan
 
@@ -669,7 +855,7 @@ final class WindowModel: Identifiable {
     /// Rescans directories and splices each into the tree. Must run inside `enqueueMutation`.
     func rescanSubtrees(_ nodes: [NodeID], announce: Bool) async {
         for node in nodes {
-            guard phase == .loaded, let tree, Int(node) < tree.count, !tree.isRemoved(node), tree.isDirectory(node) else { continue }
+            guard phase == .loaded, let tree = fullTree, Int(node) < tree.count, !tree.isRemoved(node), tree.isDirectory(node) else { continue }
             let name = tree.name(of: node)
             // A folder whose path holds a name that is not valid UTF-8 cannot be addressed by a
             // `String` path: scanning that would find nothing and take the folder off the map.
@@ -690,10 +876,14 @@ final class WindowModel: Identifiable {
             guard result.rootKind == .directory else {
                 // The folder is gone: take it out, unless it is the scan root itself.
                 if node != tree.root, !FileManager.default.fileExists(atPath: path) {
-                    let mutated = await Task.detached { () -> FileTree in
+                    let filter = viewFilter
+                    let mirror = mirrorForMutation
+                    let mutated = await Task.detached { () -> ShownTree in
                         var copy = tree
                         copy.remove(node)
-                        return copy
+                        var shown = mirror
+                        if shown?.isRemoved(node) == false { shown?.remove(node) }
+                        return WindowModel.derive(copy, filter: filter, mirroring: shown)
                     }.value
                     guard token == scanToken else { return }
                     adoptMutatedTree(mutated)
@@ -704,16 +894,26 @@ final class WindowModel: Identifiable {
             let selectedPaths = selection.prefix(200).filter { $0 != node && tree.isAncestor(node, of: $0) }.map { tree.path(of: $0) }
             let primaryPath = primarySelection.flatMap { selection.contains($0) ? tree.path(of: $0) : nil }
             let replacement = result.tree
-            let (mutated, before, after) = await Task.detached { () -> (FileTree, FileTree.Totals, FileTree.Totals) in
+            let filter = viewFilter
+            let mirror = mirrorForMutation
+            let (mutated, before, after) = await Task.detached { () -> (ShownTree, FileTree.Totals, FileTree.Totals) in
                 var copy = tree
                 let change = copy.replaceSubtree(at: node, with: replacement)
-                return (copy, change.before, change.after)
+                // The same graft on the tree shown gives the new nodes the same ids there.
+                var shown = mirror
+                if let current = shown, !current.isRemoved(node), current.count == tree.count {
+                    shown?.replaceSubtree(at: node, with: replacement)
+                } else {
+                    shown = nil
+                }
+                return (WindowModel.derive(copy, filter: filter, mirroring: shown), change.before, change.after)
             }.value
             guard token == scanToken else { return }
             adoptMutatedTree(mutated)
-            let restored = selectedPaths.compactMap { mutated.node(atPath: $0) }
+            guard let shown = self.tree else { return }
+            let restored = selectedPaths.compactMap { shown.node(atPath: $0) }
             if !restored.isEmpty { selection.formUnion(restored) }
-            if let primaryPath, let primary = mutated.node(atPath: primaryPath), selection.contains(primary) {
+            if let primaryPath, let primary = shown.node(atPath: primaryPath), selection.contains(primary) {
                 primarySelection = primary
             }
             if announce {
@@ -1036,6 +1236,7 @@ final class WindowModel: Identifiable {
         case .undoTrash: undoTrash()
         case .showIssues: showsIssues = true
         case .grantAccess: app.openFullDiskAccessSettings()
+        case .undoExclusion: undoExclusion()
         }
     }
 }

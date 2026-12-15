@@ -25,6 +25,11 @@ public struct TreemapViewRepresentable: NSViewRepresentable {
     public var showsTileBorders: Bool = true
     /// See ``TreemapView/maxDepth``.
     public var maxDepth: Int?
+    /// The owner's generation of node ids: when given, a new tree with the same value as the
+    /// previous one keeps the ids of the tree before (see ``TreemapView/setTree(_:nodeIDsStable:)``).
+    /// Without it the view guesses from the trees' revisions, which a tree shown with fewer
+    /// items hidden than before (a lower revision, the same ids) defeats.
+    public var nodeIDEpoch: Int?
     /// Held weakly by the view.
     public var delegate: (any TreemapViewDelegate)?
     /// Called once with the new view, for owners that want to send it commands (zoom, focus).
@@ -53,18 +58,25 @@ public struct TreemapViewRepresentable: NSViewRepresentable {
         self.onCreate = onCreate
     }
 
+    /// Remembers the id generation of the tree last handed to the view.
+    public final class Coordinator {
+        var nodeIDEpoch: Int?
+    }
+
+    public func makeCoordinator() -> Coordinator { Coordinator() }
+
     public func makeNSView(context: Context) -> TreemapView {
         let view = TreemapView(frame: .zero)
-        apply(to: view)
+        apply(to: view, coordinator: context.coordinator)
         onCreate?(view)
         return view
     }
 
     public func updateNSView(_ view: TreemapView, context: Context) {
-        apply(to: view)
+        apply(to: view, coordinator: context.coordinator)
     }
 
-    private func apply(to view: TreemapView) {
+    private func apply(to view: TreemapView, coordinator: Coordinator) {
         view.delegate = delegate
         view.isScanning = isScanning
         view.mapStyle = mapStyle
@@ -77,7 +89,12 @@ public struct TreemapViewRepresentable: NSViewRepresentable {
         view.showsTileBorders = showsTileBorders
         view.maxDepth = maxDepth
         // Tree first: root and selection ids refer to it.
-        view.tree = tree
+        if let nodeIDEpoch {
+            view.setTree(tree, nodeIDsStable: coordinator.nodeIDEpoch == nodeIDEpoch)
+            coordinator.nodeIDEpoch = nodeIDEpoch
+        } else {
+            view.tree = tree
+        }
         view.rootNode = rootNode
         view.highlight = highlight
         view.selection = selection

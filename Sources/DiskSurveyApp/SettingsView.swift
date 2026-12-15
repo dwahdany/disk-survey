@@ -119,10 +119,15 @@ private struct ScanningSettings: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            Section {
+                Toggle("Hide system folders", isOn: $preferences.hidesSystemFolders)
+            } footer: {
+                Text("Leaves System, Library, private, usr, bin, sbin, cores and the hidden items at the top of the startup disk out of the map; Users, Applications and opt stay. They are still scanned, so showing them again (View › Hide System Folders, ⇧⌘H) is instant. To leave something out of one scan only, choose Exclude from This Scan in its context menu.")
+            }
             if app.isSandboxed { allowedLocations }
         }
         .formStyle(.grouped)
-        .frame(height: app.isSandboxed ? min(760, 520 + CGFloat(max(1, app.access.storedGrants.count)) * 34) : 390)
+        .frame(height: app.isSandboxed ? min(840, 600 + CGFloat(max(1, app.access.storedGrants.count)) * 34) : 470)
     }
 
     /// Sandboxed edition: the disks and folders the user allowed, with a way to take one back.

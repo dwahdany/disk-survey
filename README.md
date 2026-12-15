@@ -109,6 +109,13 @@ store release would be (`Scripts/build-app.sh --sandbox` builds it locally).
   contents no longer match the scan (including folders of a stopped scan and folders holding
   excluded items), are left alone until you rescan. Put Back only restores the item Disk Survey
   itself moved to the Trash. Rescan a folder or everything at any time.
+- **Excluding and hiding.** *Exclude from This Scan* (context menu, ⌥⌘E) takes an item out of the
+  map at once, without scanning again; *Exclude from All Scans* also adds it to Settings ›
+  Scanning, so later scans skip it. **View › Hide System Folders** (⇧⌘H) leaves `System`,
+  `Library`, `private`, `usr`, `bin`, `sbin`, `cores` and the hidden items at the top of the
+  startup disk out of the map; `Users`, `Applications` and `opt` stay. Hidden items stay in the
+  scan, so the status bar's "hidden" button lists them with their sizes and shows them again
+  instantly. A folder that holds a hidden item is not offered for the Trash.
 - **Friendly start.** Volumes with capacity bars, common folders, recent scans, drag and drop of
   any folder (also onto the Dock icon), and guidance for granting Full Disk Access.
 - **Careful accounting.** Allocated size first, logical size second; hard links counted once;

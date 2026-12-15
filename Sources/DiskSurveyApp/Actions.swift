@@ -193,6 +193,14 @@ extension WindowModel {
                 self?.enqueueMutation { await self?.rescanSubtrees([first], announce: true) }
             })
         }
+        let excludable = !excludableSelection().isEmpty
+        menu.addItem(ActionMenuItem("Exclude from This Scan", symbol: "eye.slash", enabled: excludable) { [weak self] in
+            self?.excludeSelection(permanently: false)
+        })
+        menu.addItem(ActionMenuItem("Exclude from All Scans", symbol: "nosign", enabled: excludable) { [weak self] in
+            self?.excludeSelection(permanently: true)
+        })
+        menu.addItem(.separator())
         menu.addItem(ActionMenuItem("Move to Trash", symbol: "trash", enabled: live && phase == .loaded) { [weak self] in self?.requestTrash() })
         return menu
     }
@@ -209,7 +217,11 @@ extension WindowModel {
     /// those whose contents differ from the tree, which covers folders of a stopped scan.
     var trashRules: TrashService.Rules {
         var excluded = scanOptionsInUse.excludedPaths
-        for path in preferences.excludedPaths where !excluded.contains(path) { excluded.append(path) }
+        // Items hidden from the map are on disk all the same: a folder holding one shows less
+        // than it would move to the Trash.
+        for path in preferences.excludedPaths + hiddenItems.map(\.path) where !excluded.contains(path) {
+            excluded.append(path)
+        }
         return TrashService.Rules(
             mountPointPaths: Set(app.volumes.map { $0.url.standardizedFileURL.path }), excludedPaths: excluded,
             excludedPathsFollowSymlinks: scanOptionsInUse.excludedPathsFollowSymlinks)
@@ -244,7 +256,10 @@ extension WindowModel {
             case .removed: "“\(name)” is no longer in the map."
             case .containsMountPoint:
                 "“\(name)” contains a mounted volume (“\(((entry.detail ?? "") as NSString).lastPathComponent)”). Eject it first."
-            case .containsExcludedPath: "“\(name)” contains an item excluded from scans (\(entry.detail ?? "see Settings"))."
+            case .containsExcludedPath:
+                hiddenItems.contains(where: { $0.path == entry.detail }) && !preferences.excludedPaths.contains(entry.detail ?? "")
+                    ? "“\(name)” contains an item hidden from the map (\(entry.detail ?? "")). Show it again first."
+                    : "“\(name)” contains an item excluded from scans (\(entry.detail ?? "see Settings"))."
             case .incompleteScan: "The scan was stopped; rescan “\(name)” before moving it to the Trash."
             case .unrepresentableName:
                 "“\(name)” has a name that is not valid text (UTF-8), which Disk Survey cannot safely address. Use Finder."
@@ -275,7 +290,7 @@ extension WindowModel {
     }
 
     private func runTrash(_ request: TrashRequest) async {
-        guard phase == .loaded, let tree else { return }
+        guard phase == .loaded, let tree, let full = fullTree else { return }
         guard let scanRoot, FileManager.default.fileExists(atPath: scanRoot.path) else {
             alert = AlertInfo(title: "The scanned location is no longer available", message: "Nothing was moved to the Trash.")
             return
@@ -296,10 +311,15 @@ extension WindowModel {
         setBusy(nil)
         guard token == treeGeneration, phase == .loaded else { return }
         if !outcome.removedNodes.isEmpty {
-            let (mutated, freed) = await Task.detached { () -> (FileTree, FileTree.Totals) in
-                var copy = tree
+            // Applied to the tree as scanned (ids are the same in the one shown).
+            let filter = viewFilter
+            let mirror = mirrorForMutation
+            let (mutated, freed) = await Task.detached { () -> (ShownTree, FileTree.Totals) in
+                var copy = full
                 let freed = TrashService.apply(outcome, to: &copy)
-                return (copy, freed)
+                var shown = mirror
+                if shown != nil { TrashService.apply(outcome, to: &shown!) }
+                return (WindowModel.derive(copy, filter: filter, mirroring: shown), freed)
             }.value
             guard token == treeGeneration else { return }
             adoptMutatedTree(mutated)
@@ -354,7 +374,7 @@ extension WindowModel {
         let (restored, failed) = await Task.detached { TrashService.putBack(items) }.value
         let failures = failed.map { "\($0.path) — \($0.message)" }
         setBusy(nil)
-        if let tree, !restored.isEmpty {
+        if let tree = fullTree, !restored.isEmpty {
             // Rescan each affected folder once; a folder inside another affected folder is covered by it.
             var parents: [NodeID] = []
             for path in Set(restored.map { ($0 as NSString).deletingLastPathComponent }) {
@@ -377,13 +397,15 @@ extension WindowModel {
     /// Removes nodes whose files no longer exist (after a drag that moved them elsewhere).
     func reconcileMissing(_ nodes: [NodeID]) {
         enqueueMutation { [weak self] in
-            guard let self, self.phase == .loaded, let tree = self.tree else { return }
+            guard let self, self.phase == .loaded, let tree = self.fullTree else { return }
             // The exact bytes, not the display path: a name that is not valid UTF-8 would look
             // missing under its `String` spelling and be dropped from the tree for no reason.
             let candidates = nodes.filter { Int($0) < tree.count && !tree.isRemoved($0) && $0 != tree.root }
                 .map { ($0, tree.fileSystemPath(of: $0) + [0]) }
             let token = self.treeGeneration
-            let result = await Task.detached { () -> FileTree? in
+            let filter = self.viewFilter
+            let mirror = self.mirrorForMutation
+            let result = await Task.detached { () -> ShownTree? in
                 var info = stat()
                 let gone = candidates.filter { candidate in
                     candidate.1.withUnsafeBufferPointer { bytes in
@@ -393,7 +415,9 @@ extension WindowModel {
                 guard !gone.isEmpty else { return nil }
                 var copy = tree
                 copy.remove(gone)
-                return copy
+                var shown = mirror
+                if let current = mirror { shown?.remove(gone.filter { !current.isRemoved($0) }) }
+                return WindowModel.derive(copy, filter: filter, mirroring: shown)
             }.value
             if let result, token == self.treeGeneration { self.adoptMutatedTree(result) }
         }

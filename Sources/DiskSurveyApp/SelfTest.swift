@@ -115,6 +115,7 @@ final class SelfTest {
                 await scanViewBodies()
                 await mapDepth()
                 await focusAndTrashCommand()
+                await exclusions()
             } else {
                 check(false, "fixture scan finished")
             }
@@ -789,6 +790,88 @@ final class SelfTest {
     }
 
     /// #5: with the search field being edited, Move to Trash is disabled, so ⌘⌫ reaches the text.
+    /// Waits up to `timeout` seconds for `condition` (work queued behind `enqueueMutation`).
+    private func wait(_ timeout: Double = 3, until condition: () -> Bool) async -> Bool {
+        var waited = 0.0
+        while !condition() {
+            if waited >= timeout { return false }
+            await pause(0.02)
+            waited += 0.02
+        }
+        return true
+    }
+
+    /// Excluding from this scan and from all scans, showing again, the guard on Trash, rescans,
+    /// and Hide System Folders on a folder that has none.
+    private func exclusions() async {
+        guard let deep = node("sub/deep"), let sub = node("sub"), let other = node("other"), let before = model.tree
+        else { return check(false, "exclusion fixture nodes found") }
+        let rootSize = before.size(of: before.root)
+        let deepSize = before.size(of: deep)
+        let settingsBefore = model.preferences.excludedPaths
+
+        // From this scan: gone from the map at once, still in the scanned tree, Settings untouched.
+        model.select([deep], primary: deep)
+        model.excludeSelection(permanently: false)
+        let hidden = await wait { self.model.tree?.isRemoved(deep) == true }
+        check(hidden, "Exclude from This Scan takes the item out of the map")
+        check(model.fullTree.map { !$0.isRemoved(deep) } == true, "…but keeps it in the scanned tree")
+        check(model.tree.map { $0.size(of: $0.root) } == rootSize - deepSize, "…and the totals above it shrink by its size")
+        check(model.hiddenItems.map(\.path) == [before.path(of: deep)] && model.hiddenTotals.allocated == deepSize,
+            "…and the status bar lists it with its size", "\(model.hiddenItems.map(\.path))")
+        check(model.preferences.excludedPaths == settingsBefore, "…without touching Settings")
+        check(model.selection.isEmpty, "…and leaves the selection")
+
+        // A folder holding a hidden item is not offered for the Trash.
+        model.select([sub], primary: sub)
+        model.requestTrash()
+        check(model.trashRequest == nil && model.alert?.message.contains("hidden from the map") == true,
+            "a folder holding a hidden item is refused for the Trash", model.alert?.message ?? "no alert")
+        model.alert = nil
+
+        // A rescan of the folder keeps the item hidden.
+        model.enqueueMutation { [model] in await model.rescanSubtrees([sub], announce: false) }
+        await pause(0.1); await settle()
+        check(node("sub") != nil && node("sub/deep") == nil && model.fullTree?.node(atPath: before.path(of: deep)) != nil,
+            "a rescan of the enclosing folder keeps the excluded item hidden")
+        if let full = model.fullTree, let shown = model.tree {
+            // The rescan was applied to the tree shown as well; it must equal a fresh derivation.
+            let fresh = WindowModel.derive(full, filter: model.viewFilter).shown
+            check(shown.totals(of: shown.root) == fresh.totals(of: fresh.root) && shown.count == fresh.count
+                && model.hiddenItems.count == 1, "…and the tree shown matches one derived afresh")
+        }
+        model.toast = nil
+
+        // Undo shows it again, without a scan.
+        model.lastExclusion = ([before.path(of: deep)], false)
+        model.undoExclusion()
+        let back = await wait { self.node("sub/deep") != nil }
+        check(back && model.hiddenItems.isEmpty && model.tree.map { $0.size(of: $0.root) } == rootSize,
+            "Undo brings the item and its size back")
+
+        // From all scans: in Settings, hidden at once; Undo takes back exactly that entry.
+        model.select([other], primary: other)
+        model.excludeSelection(permanently: true)
+        let otherPath = before.path(of: other)
+        let gone = await wait { self.node("other") == nil }
+        check(gone && model.preferences.excludedPaths == settingsBefore + [otherPath], "Exclude from All Scans adds it to Settings and hides it")
+        model.undoExclusion()
+        let returned = await wait { self.node("other") != nil }
+        check(returned && model.preferences.excludedPaths == settingsBefore, "…and Undo takes the Settings entry back")
+        model.toast = nil
+
+        // No system folders in a temporary folder: hiding them changes nothing.
+        let generation = model.treeGeneration
+        model.preferences.hidesSystemFolders = true
+        model.viewFilterChanged()
+        await pause(0.3)
+        check(model.hiddenItems.isEmpty && model.tree.map { $0.size(of: $0.root) } == rootSize,
+            "Hide System Folders leaves a folder outside the startup disk’s top level alone")
+        check(model.treeGeneration == generation, "…without replacing the tree")
+        model.preferences.hidesSystemFolders = false
+        await settle(0.2)
+    }
+
     private func focusAndTrashCommand() async {
         guard let window = model.window, let keep = node("other/keep.bin") else { return }
         let app = model.app

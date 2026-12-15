@@ -116,6 +116,8 @@ struct CommandState: Equatable {
     var canAct = false
     var canTrash = false
     var canUndoTrash = false
+    var canExclude = false
+    var hasExclusions = false
     var canGoBack = false
     var canGoForward = false
     var canZoomOut = false
@@ -271,6 +273,11 @@ struct DiskSurveyCommands: Commands {
             }
             .keyboardShortcut(.delete, modifiers: .command)
             WindowCommand("Put Back Trashed Items", app: app, enabled: { $0.canUndoTrash }) { $0.undoTrash() }
+            Divider()
+            WindowCommand("Exclude from This Scan", app: app, enabled: { $0.canExclude }) { $0.excludeSelection(permanently: false) }
+                .keyboardShortcut("e", modifiers: [.command, .option])
+            WindowCommand("Exclude from All Scans", app: app, enabled: { $0.canExclude }) { $0.excludeSelection(permanently: true) }
+            WindowCommand("Show Excluded Items", app: app, enabled: { $0.hasExclusions }) { $0.showAgain($0.hiddenPaths) }
         }
         CommandGroup(after: .pasteboard) {
             Divider()
@@ -298,6 +305,8 @@ struct DiskSurveyCommands: Commands {
             Toggle("Names on the Map", isOn: $preferences.showsLabels)
                 .keyboardShortcut("l", modifiers: [.command, .shift])
             Toggle("Packages as Single Items", isOn: $preferences.packagesAsItems)
+            Toggle("Hide System Folders", isOn: $preferences.hidesSystemFolders)
+                .keyboardShortcut("h", modifiers: [.command, .shift])
             Divider()
             Toggle("Outline", isOn: $preferences.showsOutline)
                 .keyboardShortcut("s", modifiers: [.command, .option])
@@ -350,6 +359,8 @@ struct HelpView: View {
         ("⇧⌘R", "Reveal in Finder"),
         ("⌥⌘C", "Copy path"),
         ("⌘⌫", "Move to Trash (asks first, unless turned off in Settings)"),
+        ("⌥⌘E", "Exclude the selection from this scan (the status bar brings it back)"),
+        ("⇧⌘H", "Hide or show the startup disk’s system folders"),
         ("⌘R · ⌥⌘R", "Rescan the folder shown · rescan everything"),
         ("⌘F", "Search; matches stay bright in the map"),
         ("⌘1 · ⌘2", "Color by kind · by age"),

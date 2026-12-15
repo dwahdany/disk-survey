@@ -171,6 +171,7 @@ struct ScanView: View {
         }
         .toolbar { toolbar }
         .onChange(of: preferences.packagesAsItems) { model.preferencesChanged() }
+        .onChange(of: preferences.hidesSystemFolders) { model.viewFilterChanged() }
         .onChange(of: preferences.mapPalette) { model.mapView?.appearance = preferences.mapPalette.appearance }
         .onExitCommand { if model.phase == .scanning { model.cancelScan() } else if model.searchIsActive { model.clearSearch() } }
     }
@@ -481,7 +482,7 @@ struct MapPane: View {
                     showsLabels: preferences.showsLabels, showsTooltip: true, isScanning: model.phase == .scanning,
                     cushionStrength: Float(preferences.cushionStrength), showsTileBorders: preferences.showsTileBorders,
                     maxDepth: preferences.mapDepth == MapDepth.all ? nil : preferences.mapDepth,
-                    delegate: model,
+                    nodeIDEpoch: model.idEpoch, delegate: model,
                     onCreate: { view in
                         model.mapView = view
                         view.appearance = model.preferences.mapPalette.appearance
@@ -516,7 +517,7 @@ extension TreemapViewRepresentable {
         tree: FileTree?, rootNode: NodeID, selection: Set<NodeID>, primarySelection: NodeID?, highlight: TreemapHighlight,
         colorMode: TreemapColorMode, mapStyle: TreemapMapStyle, sizeMetric: TreemapLayoutOptions.SizeMetric,
         packagesAsLeaves: Bool, showsLabels: Bool, showsTooltip: Bool, isScanning: Bool, cushionStrength: Float,
-        showsTileBorders: Bool, maxDepth: Int?, delegate: (any TreemapViewDelegate)?,
+        showsTileBorders: Bool, maxDepth: Int?, nodeIDEpoch: Int? = nil, delegate: (any TreemapViewDelegate)?,
         onCreate: (@MainActor (TreemapView) -> Void)?
     ) {
         self.init(
@@ -526,6 +527,7 @@ extension TreemapViewRepresentable {
         self.cushionStrength = cushionStrength
         self.showsTileBorders = showsTileBorders
         self.maxDepth = maxDepth
+        self.nodeIDEpoch = nodeIDEpoch
     }
 }
 
@@ -732,6 +734,18 @@ struct StatusBar: View {
                 .help("Folders Disk Survey could not read")
                 .popover(isPresented: $model.showsIssues, arrowEdge: .top) { IssuesPopover(model: model, summary: summary) }
             }
+            if !model.hiddenItems.isEmpty {
+                Button {
+                    model.showsHiddenItems = true
+                } label: {
+                    let totals = model.hiddenTotals
+                    Label("\(Format.bytes(model.sizeMode == .allocated ? totals.allocated : totals.logical)) hidden", systemImage: "eye.slash")
+                        .monospacedDigit()
+                }
+                .buttonStyle(.plain)
+                .help("Items left out of the map: excluded from this scan, or system folders")
+                .popover(isPresented: $model.showsHiddenItems, arrowEdge: .top) { HiddenItemsPopover(model: model) }
+            }
             if let volume = model.rootVolume, model.phase == .loaded {
                 Button {
                     model.showsVolumeInfo = true
@@ -930,6 +944,8 @@ struct CapacityBar: View {
 struct VolumeBreakdown {
     var total: UInt64
     var scanned: UInt64
+    /// Found by the scan but left out of the map (excluded from this scan, system folders).
+    var leftOut: UInt64
     var hidden: UInt64
     var purgeable: UInt64
     var free: UInt64
@@ -937,8 +953,10 @@ struct VolumeBreakdown {
     @MainActor init(volume: Volume, model: WindowModel) {
         total = max(volume.totalCapacity, 1)
         let used = volume.usedCapacity
-        let found = model.tree.map { $0.size(of: $0.root) } ?? 0
-        scanned = min(found, used)
+        let found = model.fullTree.map { $0.size(of: $0.root) } ?? 0
+        let shown = model.tree.map { $0.size(of: $0.root) } ?? 0
+        scanned = min(shown, used)
+        leftOut = min(found, used) - scanned
         hidden = used > found ? used - found : 0
         purgeable = volume.purgeableCapacity
         free = volume.availableCapacity
@@ -948,6 +966,7 @@ struct VolumeBreakdown {
         let whole = Double(total)
         return [
             .init(id: "scanned", fraction: Double(scanned) / whole, color: .accentColor),
+            .init(id: "leftOut", fraction: Double(leftOut) / whole, color: .accentColor.opacity(0.4)),
             .init(id: "hidden", fraction: Double(hidden) / whole, color: .orange),
             .init(id: "purgeable", fraction: Double(purgeable) / whole, color: .secondary.opacity(0.45)),
         ]
@@ -969,6 +988,9 @@ struct VolumePopover: View {
             CapacityBar(segments: breakdown.segments).frame(height: 10)
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
                 row(.accentColor, "Shown in the map", breakdown.scanned)
+                if breakdown.leftOut > 0 {
+                    row(.accentColor.opacity(0.4), "Hidden from the map", breakdown.leftOut)
+                }
                 if model.preferences.showHiddenSpace {
                     row(.orange, "Not visible to Disk Survey", breakdown.hidden)
                 }

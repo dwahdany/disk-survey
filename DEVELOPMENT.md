@@ -90,7 +90,8 @@ DiskSurvey --self-test                                  # in-app checks; prints 
 
 Other switches: `--select <path>`, `--zoom <path>`, `--color kind|age`,
 `--style adaptive|framed|grouped|cushion`, `--depth 1…4|all`, `--hover <path>` (hover outline and
-tooltip for that item), `--settings general|scanning|appearance`, `--trash-sheet`,
+tooltip for that item), `--hide-system on|off` (View › Hide System Folders), `--hide <path>`
+(Exclude from This Scan, repeatable), `--settings general|scanning|appearance`, `--trash-sheet`,
 `--cancel-after <seconds>`, `--dump-menu`, and `--exercise-actions` (trash, undo and rescan
 against a throwaway folder that must be named `disksurvey-action-test`; `--action-fixture` makes
 one in the temporary folder and scans it), and `--sandbox-report` (what the process is and can

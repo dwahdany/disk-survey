@@ -150,6 +150,9 @@ final class Preferences {
     var showHiddenSpace: Bool { didSet { defaults.set(showHiddenSpace, forKey: "showHiddenSpace") } }
     var crossMountPoints: Bool { didSet { defaults.set(crossMountPoints, forKey: "crossMountPoints") } }
     var excludedPaths: [String] { didSet { defaults.set(excludedPaths, forKey: "excludedPaths") } }
+    /// View › Hide System Folders: leave /System, /Library, /private, /usr and the like out of
+    /// the map of a startup disk (see `SystemFolders`).
+    var hidesSystemFolders: Bool { didSet { defaults.set(hidesSystemFolders, forKey: "hidesSystemFolders") } }
     /// 0 = automatic.
     var threadCount: Int { didSet { defaults.set(threadCount, forKey: "threadCount") } }
     var showsInspector: Bool { didSet { defaults.set(showsInspector, forKey: "showsInspector") } }
@@ -176,6 +179,7 @@ final class Preferences {
         showHiddenSpace = defaults.bool(forKey: "showHiddenSpace")
         crossMountPoints = defaults.bool(forKey: "crossMountPoints")
         excludedPaths = defaults.stringArray(forKey: "excludedPaths") ?? []
+        hidesSystemFolders = defaults.bool(forKey: "hidesSystemFolders")
         threadCount = defaults.integer(forKey: "threadCount")
         showsInspector = defaults.bool(forKey: "showsInspector")
         showsOutline = defaults.bool(forKey: "showsOutline")
@@ -239,6 +243,10 @@ struct LaunchOptions: Sendable {
     var sandboxReport = false
     /// Forget the grants stored by earlier harness runs before doing anything else.
     var forgetGrants = false
+    /// View › Hide System Folders, for screenshots.
+    var hideSystem: Bool?
+    /// Exclude these items from the scan shown (as the context menu's "Exclude from This Scan").
+    var hidePaths: [String] = []
 
     var isHarness: Bool {
         snapshotPath != nil || measureStalls || dumpMenu || exerciseActions || selfTest || actionFixture || sandboxReport || forgetGrants
@@ -287,6 +295,8 @@ struct LaunchOptions: Sendable {
             case "--action-fixture": actionFixture = true
             case "--sandbox-report": sandboxReport = true
             case "--forget-grants": forgetGrants = true
+            case "--hide-system": hideSystem = value() != "off"
+            case "--hide": if let path = value() { hidePaths.append(path) }
             default:
                 // `DiskSurvey <path>`; AppKit's own `-Key value` options are skipped in pairs.
                 if argument.hasPrefix("-") {
